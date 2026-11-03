@@ -77,6 +77,7 @@ const AdminCropTracker = React.lazy(() => import("./pages/AdminCropTracker"));
 const FarmLog = React.lazy(() => import("./pages/FarmLog"));
 const FarmOS = React.lazy(() => import("./pages/FarmOS"));
 const AdminFarmLogPlans = React.lazy(() => import("./pages/AdminFarmLogPlans"));
+const AdminFarmOSAccess = React.lazy(() => import("./pages/AdminFarmOSAccess"));
 
 function App() {
   return (
@@ -418,6 +419,14 @@ function App() {
                     element={
                       <ProtectedRoute allowedRoles={["admin"]}>
                         <AdminFarmLogPlans />
+                      </ProtectedRoute>
+                    }
+                  />
+                  <Route
+                    path="/admin/farm-os"
+                    element={
+                      <ProtectedRoute allowedRoles={["admin"]}>
+                        <AdminFarmOSAccess />
                       </ProtectedRoute>
                     }
                   />
