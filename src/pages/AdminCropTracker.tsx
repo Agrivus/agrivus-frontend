@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import api from "../services/api";
 import { Card, LoadingSpinner } from "../components/common";
 
@@ -23,12 +23,21 @@ interface CropEntry {
   crop_category: string;
   quantity: string | null;
   unit: string | null;
-  harvest_date: string | null;
+  harvest_date: string | null; // YYYY-MM-DD
+  days_until_harvest: number | null;
   notes: string | null;
   status: "upcoming" | "harvesting" | "harvested" | "cancelled";
   is_registered: boolean;
   pending_claims: number;
   created_at: string;
+}
+
+interface Summary {
+  total: number;
+  active: number;
+  due_soon: number;
+  overdue: number;
+  pending_claims: number;
 }
 
 interface Claim {
@@ -58,14 +67,36 @@ const STATUS_COLOR: Record<string, string> = {
   cancelled:  "bg-red-100 text-red-800",
 };
 
-function isHarvestingSoon(d: string | null) {
-  if (!d) return false;
-  const days = Math.ceil((new Date(d).getTime() - Date.now()) / 86400000);
-  return days >= 0 && days <= 7;
+const DUE_SOON_DAYS = 7;
+const NO_FARMER_RESULTS = { registered: [], unregistered: [], noMatches: false, searchTerm: "" };
+
+type HarvestState = "overdue" | "today" | "soon" | null;
+
+// Days are computed by the server from the calendar date, so a harvest due
+// today reads "Due today" rather than "Overdue" once midnight UTC has passed.
+function harvestState(entry: CropEntry): HarvestState {
+  const days = entry.days_until_harvest;
+  if (days === null || entry.status === "harvested" || entry.status === "cancelled") return null;
+  if (days < 0) return "overdue";
+  if (days === 0) return "today";
+  if (days <= DUE_SOON_DAYS) return "soon";
+  return null;
 }
-function isOverdue(d: string | null, status: string) {
-  if (!d || status === "harvested" || status === "cancelled") return false;
-  return new Date(d) < new Date();
+
+function harvestStateLabel(entry: CropEntry): string {
+  const days = entry.days_until_harvest ?? 0;
+  switch (harvestState(entry)) {
+    case "overdue": return `Overdue by ${Math.abs(days)} day${Math.abs(days) === 1 ? "" : "s"}`;
+    case "today":   return "Due today";
+    case "soon":    return `In ${days} day${days === 1 ? "" : "s"}`;
+    default:        return "";
+  }
+}
+
+// Parse YYYY-MM-DD as a local calendar date so the shown day never shifts.
+function formatHarvestDate(value: string) {
+  const [y, m, d] = value.split("-").map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
 }
 
 const emptyForm = {
@@ -80,24 +111,31 @@ const emptyForm = {
   status:                 "upcoming" as CropEntry["status"],
 };
 
+const emptyFilters = { category: "", status: "", search: "" };
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function AdminCropTracker() {
+  const [searchParams] = useSearchParams();
   const [entries,     setEntries]     = useState<CropEntry[]>([]);
+  const [summary,     setSummary]     = useState<Summary | null>(null);
   const [categories,  setCategories]  = useState<string[]>([]);
   const [claims,      setClaims]      = useState<Claim[]>([]);
   const [claimsCount, setClaimsCount] = useState(0);
   const [loading,     setLoading]     = useState(true);
   const [saving,      setSaving]      = useState(false);
-  const [activeTab,   setActiveTab]   = useState<"tracker" | "claims">("tracker");
+  const [activeTab,   setActiveTab]   = useState<"tracker" | "claims">(
+    searchParams.get("tab") === "claims" ? "claims" : "tracker",
+  );
   const [feedback,    setFeedback]    = useState<{ type: "success" | "error"; msg: string } | null>(null);
 
-  const [filters,    setFilters]    = useState({ category: "", farmer_id: "", status: "" });
-  const [pagination, setPagination] = useState({ page: 1, limit: 50, total: 0, totalPages: 0 });
+  const [filters,     setFilters]     = useState({ ...emptyFilters });
+  const [searchInput, setSearchInput] = useState("");
+  const [pagination,  setPagination]  = useState({ page: 1, limit: 50, total: 0, totalPages: 0 });
 
   // Farmer search state
   const [farmerSearch,       setFarmerSearch]       = useState("");
-  const [farmerResults,      setFarmerResults]      = useState<{ registered: Farmer[]; unregistered: Farmer[]; noMatches: boolean; searchTerm: string }>({ registered: [], unregistered: [], noMatches: false, searchTerm: "" });
+  const [farmerResults,      setFarmerResults]      = useState<{ registered: Farmer[]; unregistered: Farmer[]; noMatches: boolean; searchTerm: string }>(NO_FARMER_RESULTS);
   const [farmerSearching,    setFarmerSearching]    = useState(false);
   const [showAddUnregistered, setShowAddUnregistered] = useState(false);
   const [newUnregForm,       setNewUnregForm]       = useState({ full_name: "", phone: "", notes: "" });
@@ -106,7 +144,10 @@ export default function AdminCropTracker() {
   const [modalOpen,       setModalOpen]       = useState(false);
   const [editingId,       setEditingId]       = useState<string | null>(null);
   const [form,            setForm]            = useState({ ...emptyForm });
+  const [formError,       setFormError]       = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+
+  const filtersActive = Boolean(filters.category || filters.status || filters.search);
 
   // ── Load data ───────────────────────────────────────────────────────────────
 
@@ -114,17 +155,18 @@ export default function AdminCropTracker() {
     try {
       setLoading(true);
       const params: any = { page: pagination.page, limit: pagination.limit };
-      if (filters.category)  params.category  = filters.category;
-      if (filters.farmer_id) params.farmer_id = filters.farmer_id;
-      if (filters.status)    params.status    = filters.status;
+      if (filters.category) params.category = filters.category;
+      if (filters.status)   params.status   = filters.status;
+      if (filters.search)   params.search   = filters.search;
       const res = await api.get("/admin/crop-tracker", { params });
       if (res.data.success) {
         setEntries(res.data.data.entries);
+        setSummary(res.data.data.summary);
         setPagination((p) => ({ ...p, ...res.data.data.pagination }));
       }
     } catch (err) { console.error(err); }
     finally { setLoading(false); }
-  }, [pagination.page, filters]);
+  }, [pagination.page, pagination.limit, filters]);
 
   const loadCategories = useCallback(async () => {
     try {
@@ -147,28 +189,44 @@ export default function AdminCropTracker() {
   useEffect(() => { loadCategories(); }, [loadCategories]);
   useEffect(() => { loadClaims(); },     [loadClaims]);
 
-  // ── Farmer search with debounce ─────────────────────────────────────────────
+  // Any filter change returns to page 1 — otherwise a narrower filter applied
+  // from page 3 would show an empty page even when matches exist.
+  const updateFilters = (patch: Partial<typeof emptyFilters>) => {
+    setFilters((f) => ({ ...f, ...patch }));
+    setPagination((p) => ({ ...p, page: 1 }));
+  };
 
   useEffect(() => {
-    if (!modalOpen) return;
+    const timer = setTimeout(() => {
+      const next = searchInput.trim();
+      if (next !== filters.search) updateFilters({ search: next });
+    }, 350);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchInput]);
+
+  // ── Farmer search with debounce ─────────────────────────────────────────────
+
+  const farmerSelected = Boolean(form.farmer_id || form.unregistered_farmer_id);
+
+  useEffect(() => {
+    // Selecting a farmer writes their name into the search box; searching
+    // again would pop the dropdown back open over the form.
+    if (!modalOpen || editingId || farmerSelected) return;
     const timer = setTimeout(async () => {
-      if (farmerSearch.length < 2) {
-        setFarmerResults({ registered: [], unregistered: [], noMatches: false, searchTerm: "" });
-        setShowAddUnregistered(false);
+      if (farmerSearch.trim().length < 2) {
+        setFarmerResults(NO_FARMER_RESULTS);
         return;
       }
       try {
         setFarmerSearching(true);
-        const res = await api.get("/admin/crop-tracker/farmers", { params: { search: farmerSearch } });
-        if (res.data.success) {
-          setFarmerResults(res.data.data);
-          setShowAddUnregistered(res.data.data.noMatches);
-        }
+        const res = await api.get("/admin/crop-tracker/farmers", { params: { search: farmerSearch.trim() } });
+        if (res.data.success) setFarmerResults(res.data.data);
       } catch (err) { console.error(err); }
       finally { setFarmerSearching(false); }
     }, 300);
     return () => clearTimeout(timer);
-  }, [farmerSearch, modalOpen]);
+  }, [farmerSearch, modalOpen, editingId, farmerSelected]);
 
   // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -184,15 +242,17 @@ export default function AdminCropTracker() {
       setForm((f) => ({ ...f, farmer_id: "", unregistered_farmer_id: farmer.id, farmer_type: "unregistered" }));
     }
     setFarmerSearch(farmer.full_name);
-    setFarmerResults({ registered: [], unregistered: [], noMatches: false, searchTerm: "" });
+    setFarmerResults(NO_FARMER_RESULTS);
     setShowAddUnregistered(false);
+    setFormError(null);
   };
 
   const openCreate = () => {
     setEditingId(null);
     setForm({ ...emptyForm });
+    setFormError(null);
     setFarmerSearch("");
-    setFarmerResults({ registered: [], unregistered: [], noMatches: false, searchTerm: "" });
+    setFarmerResults(NO_FARMER_RESULTS);
     setShowAddUnregistered(false);
     setNewUnregForm({ full_name: "", phone: "", notes: "" });
     setModalOpen(true);
@@ -200,6 +260,7 @@ export default function AdminCropTracker() {
 
   const openEdit = (entry: CropEntry) => {
     setEditingId(entry.id);
+    setFormError(null);
     setForm({
       farmer_id:              entry.farmer_id ?? "",
       unregistered_farmer_id: entry.unregistered_farmer_id ?? "",
@@ -207,7 +268,7 @@ export default function AdminCropTracker() {
       crop_category:          entry.crop_category,
       quantity:               entry.quantity ?? "",
       unit:                   entry.unit ?? "",
-      harvest_date:           entry.harvest_date ? entry.harvest_date.split("T")[0] : "",
+      harvest_date:           entry.harvest_date ?? "",
       notes:                  entry.notes ?? "",
       status:                 entry.status,
     });
@@ -218,29 +279,44 @@ export default function AdminCropTracker() {
   const closeModal = () => {
     setModalOpen(false);
     setEditingId(null);
+    setFormError(null);
     setFarmerSearch("");
     setShowAddUnregistered(false);
+  };
+
+  const clearFilters = () => {
+    setSearchInput("");
+    setFilters({ ...emptyFilters });
+    setPagination((p) => ({ ...p, page: 1 }));
   };
 
   // ── Create unregistered farmer then auto-select ─────────────────────────────
 
   const handleCreateUnregistered = async () => {
     if (!newUnregForm.full_name.trim()) {
-      flash("error", "Name is required");
+      setFormError("The unregistered farmer's name is required");
       return;
     }
     try {
       setSaving(true);
+      setFormError(null);
       const res = await api.post("/admin/crop-tracker/unregistered-farmers", newUnregForm);
       if (res.data.success) {
         const farmer = res.data.data.farmer;
         selectFarmer({ id: farmer.id, full_name: farmer.full_name, email: null, phone: farmer.phone, type: "unregistered" });
-        setShowAddUnregistered(false);
         setNewUnregForm({ full_name: "", phone: "", notes: "" });
         flash("success", `Unregistered farmer "${farmer.full_name}" added`);
       }
     } catch (err: any) {
-      flash("error", err.response?.data?.message ?? "Failed to create farmer");
+      // A matching profile already exists — select it instead of failing.
+      const existing = err.response?.status === 409 ? err.response?.data?.data?.existing : null;
+      if (existing) {
+        selectFarmer({ id: existing.id, full_name: existing.full_name, email: null, phone: existing.phone, type: "unregistered" });
+        setNewUnregForm({ full_name: "", phone: "", notes: "" });
+        flash("success", `Selected existing unregistered farmer "${existing.full_name}"`);
+      } else {
+        setFormError(err.response?.data?.message ?? "Failed to create farmer");
+      }
     } finally {
       setSaving(false);
     }
@@ -250,27 +326,32 @@ export default function AdminCropTracker() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.crop_category.trim()) { flash("error", "Crop category is required"); return; }
-    if (!form.farmer_id && !form.unregistered_farmer_id) { flash("error", "Please select a farmer"); return; }
+    // The farmer can't change when editing, so only a new entry needs one.
+    if (!editingId && !form.farmer_id && !form.unregistered_farmer_id) { setFormError("Please select a farmer"); return; }
+    if (!form.crop_category.trim()) { setFormError("Crop category is required"); return; }
+    if (form.quantity && !(Number(form.quantity) >= 0)) { setFormError("Quantity must be a number of 0 or more"); return; }
 
     try {
       setSaving(true);
+      setFormError(null);
       const payload = {
-        farmer_id:              form.farmer_id || null,
-        unregistered_farmer_id: form.unregistered_farmer_id || null,
-        crop_category:          form.crop_category.trim(),
-        quantity:               form.quantity ? Number(form.quantity) : null,
-        unit:                   form.unit || null,
-        harvest_date:           form.harvest_date || null,
-        notes:                  form.notes.trim() || null,
-        status:                 form.status,
+        crop_category: form.crop_category.trim(),
+        quantity:      form.quantity !== "" ? Number(form.quantity) : null,
+        unit:          form.unit || null,
+        harvest_date:  form.harvest_date || null,
+        notes:         form.notes.trim() || null,
+        status:        form.status,
       };
 
       if (editingId) {
         await api.put(`/admin/crop-tracker/${editingId}`, payload);
         flash("success", "Entry updated");
       } else {
-        await api.post("/admin/crop-tracker", payload);
+        await api.post("/admin/crop-tracker", {
+          ...payload,
+          farmer_id:              form.farmer_id || null,
+          unregistered_farmer_id: form.unregistered_farmer_id || null,
+        });
         flash("success", "Entry added");
       }
 
@@ -278,7 +359,7 @@ export default function AdminCropTracker() {
       loadEntries();
       loadCategories();
     } catch (err: any) {
-      flash("error", err.response?.data?.message ?? "Failed to save");
+      setFormError(err.response?.data?.message ?? "Failed to save");
     } finally {
       setSaving(false);
     }
@@ -305,10 +386,15 @@ export default function AdminCropTracker() {
 
   // ── Claims ──────────────────────────────────────────────────────────────────
 
-  const handleApproveClaim = async (claimId: string) => {
+  const handleApproveClaim = async (claim: Claim) => {
+    const confirmed = window.confirm(
+      `Approve ${claim.user_name}'s claim to "${claim.unregistered_name}"?\n\n` +
+        `${claim.tracker_entries} crop ${claim.tracker_entries === 1 ? "entry" : "entries"} will move to their account. This can't be undone.`,
+    );
+    if (!confirmed) return;
     try {
-      await api.post(`/admin/crop-tracker/claims/${claimId}/approve`);
-      flash("success", "Claim approved — tracker entries transferred");
+      const res = await api.post(`/admin/crop-tracker/claims/${claim.id}/approve`);
+      flash("success", res.data.message ?? "Claim approved — tracker entries transferred");
       loadClaims();
       loadEntries();
     } catch (err: any) {
@@ -318,18 +404,16 @@ export default function AdminCropTracker() {
 
   const handleRejectClaim = async (claimId: string) => {
     const reason = prompt("Rejection reason (optional):");
+    if (reason === null) return;
     try {
       await api.post(`/admin/crop-tracker/claims/${claimId}/reject`, { reason });
       flash("success", "Claim rejected");
       loadClaims();
+      loadEntries();
     } catch (err: any) {
       flash("error", err.response?.data?.message ?? "Failed to reject claim");
     }
   };
-
-  // ── Stats ───────────────────────────────────────────────────────────────────
-
-  const soonCount = entries.filter((e) => isHarvestingSoon(e.harvest_date) && e.status !== "harvested" && e.status !== "cancelled").length;
 
   // ── Render ──────────────────────────────────────────────────────────────────
 
@@ -356,12 +440,13 @@ export default function AdminCropTracker() {
         </div>
       )}
 
-      {/* KPI strip */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
-        <Card className="bg-blue-50"><div className="text-center"><div className="text-2xl font-bold text-blue-600">{pagination.total}</div><div className="text-sm text-gray-600">Total Entries</div></div></Card>
-        <Card className="bg-yellow-50"><div className="text-center"><div className="text-2xl font-bold text-yellow-600">{entries.filter((e) => e.status === "upcoming" || e.status === "harvesting").length}</div><div className="text-sm text-gray-600">Active Crops</div></div></Card>
-        <Card className={soonCount > 0 ? "bg-orange-50" : "bg-gray-50"}><div className="text-center"><div className={`text-2xl font-bold ${soonCount > 0 ? "text-orange-600" : "text-gray-400"}`}>{soonCount}</div><div className="text-sm text-gray-600">Harvest ≤7 days</div></div></Card>
-        <Card className={claimsCount > 0 ? "bg-purple-50" : "bg-gray-50"} onClick={() => setActiveTab("claims")}>
+      {/* KPI strip — totals across all entries, not just the current page */}
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
+        <Card className="bg-blue-50"><div className="text-center"><div className="text-2xl font-bold text-blue-600">{summary?.total ?? "—"}</div><div className="text-sm text-gray-600">Total Entries</div></div></Card>
+        <Card className="bg-yellow-50"><div className="text-center"><div className="text-2xl font-bold text-yellow-600">{summary?.active ?? "—"}</div><div className="text-sm text-gray-600">Active Crops</div></div></Card>
+        <Card className={summary?.due_soon ? "bg-orange-50" : "bg-gray-50"}><div className="text-center"><div className={`text-2xl font-bold ${summary?.due_soon ? "text-orange-600" : "text-gray-400"}`}>{summary?.due_soon ?? "—"}</div><div className="text-sm text-gray-600">Harvest ≤{DUE_SOON_DAYS} days</div></div></Card>
+        <Card className={summary?.overdue ? "bg-red-50" : "bg-gray-50"}><div className="text-center"><div className={`text-2xl font-bold ${summary?.overdue ? "text-red-600" : "text-gray-400"}`}>{summary?.overdue ?? "—"}</div><div className="text-sm text-gray-600">Overdue</div></div></Card>
+        <Card className={claimsCount > 0 ? "bg-purple-50 cursor-pointer" : "bg-gray-50 cursor-pointer"} onClick={() => setActiveTab("claims")}>
           <div className="text-center">
             <div className={`text-2xl font-bold ${claimsCount > 0 ? "text-purple-600" : "text-gray-400"}`}>{claimsCount}</div>
             <div className="text-sm text-gray-600">Pending Claims {claimsCount > 0 && "⚠️"}</div>
@@ -396,8 +481,14 @@ export default function AdminCropTracker() {
           <Card className="mb-6">
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
               <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Farmer</label>
+                <input type="search" value={searchInput} onChange={(e) => setSearchInput(e.target.value)}
+                  placeholder="Search name or phone..."
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-green-500" />
+              </div>
+              <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Crop Category</label>
-                <select value={filters.category} onChange={(e) => setFilters((f) => ({ ...f, category: e.target.value }))}
+                <select value={filters.category} onChange={(e) => updateFilters({ category: e.target.value })}
                   className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-green-500">
                   <option value="">All Categories</option>
                   {categories.map((c) => <option key={c} value={c}>{c}</option>)}
@@ -405,19 +496,24 @@ export default function AdminCropTracker() {
               </div>
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Status</label>
-                <select value={filters.status} onChange={(e) => setFilters((f) => ({ ...f, status: e.target.value }))}
+                <select value={filters.status} onChange={(e) => updateFilters({ status: e.target.value })}
                   className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-green-500">
                   <option value="">All Statuses</option>
                   {STATUSES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
                 </select>
               </div>
-              <div className="md:col-span-2 flex items-end">
-                <button onClick={() => { setFilters({ category: "", farmer_id: "", status: "" }); setPagination((p) => ({ ...p, page: 1 })); }}
-                  className="w-full px-4 py-2 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-lg text-sm transition-colors">
+              <div className="flex items-end">
+                <button onClick={clearFilters} disabled={!filtersActive && !searchInput}
+                  className="w-full px-4 py-2 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-lg text-sm transition-colors disabled:opacity-50">
                   Clear Filters
                 </button>
               </div>
             </div>
+            {filtersActive && !loading && (
+              <p className="text-xs text-gray-500 mt-3">
+                {pagination.total} matching {pagination.total === 1 ? "entry" : "entries"}
+              </p>
+            )}
           </Card>
 
           {/* Table */}
@@ -427,8 +523,17 @@ export default function AdminCropTracker() {
             ) : entries.length === 0 ? (
               <div className="py-16 text-center text-gray-500">
                 <div className="text-5xl mb-4">🌱</div>
-                <p className="font-medium">No crop entries yet</p>
-                <p className="text-sm mt-1">Click "+ Add Entry" to start tracking</p>
+                {filtersActive ? (
+                  <>
+                    <p className="font-medium">No entries match these filters</p>
+                    <button onClick={clearFilters} className="text-sm mt-2 text-green-600 hover:text-green-700 font-medium">Clear filters</button>
+                  </>
+                ) : (
+                  <>
+                    <p className="font-medium">No crop entries yet</p>
+                    <p className="text-sm mt-1">Click "+ Add Entry" to start tracking</p>
+                  </>
+                )}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -442,10 +547,9 @@ export default function AdminCropTracker() {
                   </thead>
                   <tbody className="bg-white divide-y divide-gray-200">
                     {entries.map((entry) => {
-                      const soon    = isHarvestingSoon(entry.harvest_date);
-                      const overdue = isOverdue(entry.harvest_date, entry.status);
+                      const state = harvestState(entry);
                       return (
-                        <tr key={entry.id} className={`hover:bg-gray-50 ${overdue ? "bg-red-50" : soon ? "bg-orange-50" : ""}`}>
+                        <tr key={entry.id} className={`hover:bg-gray-50 ${state === "overdue" ? "bg-red-50" : state ? "bg-orange-50" : ""}`}>
                           <td className="px-4 py-3 whitespace-nowrap">
                             <div className="font-medium text-gray-900 text-sm flex items-center gap-1">
                               {entry.farmer_name}
@@ -464,16 +568,17 @@ export default function AdminCropTracker() {
                             <span className="inline-block px-2 py-1 bg-green-100 text-green-800 text-xs font-medium rounded-full">{entry.crop_category}</span>
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-700">
-                            {entry.quantity ? `${parseFloat(entry.quantity).toLocaleString()} ${entry.unit ?? ""}` : <span className="text-gray-400">—</span>}
+                            {entry.quantity !== null ? `${parseFloat(entry.quantity).toLocaleString()} ${entry.unit ?? ""}` : <span className="text-gray-400">—</span>}
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap">
                             {entry.harvest_date ? (
                               <div>
-                                <div className={`text-sm font-medium ${overdue ? "text-red-600" : soon ? "text-orange-600" : "text-gray-900"}`}>
-                                  {new Date(entry.harvest_date).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}
+                                <div className={`text-sm font-medium ${state === "overdue" ? "text-red-600" : state ? "text-orange-600" : "text-gray-900"}`}>
+                                  {formatHarvestDate(entry.harvest_date)}
                                 </div>
-                                {overdue && <div className="text-xs text-red-500">Overdue</div>}
-                                {soon && !overdue && <div className="text-xs text-orange-500">≤7 days</div>}
+                                {state && (
+                                  <div className={`text-xs ${state === "overdue" ? "text-red-500" : "text-orange-500"}`}>{harvestStateLabel(entry)}</div>
+                                )}
                               </div>
                             ) : <span className="text-gray-400 text-sm">Not set</span>}
                           </td>
@@ -528,6 +633,7 @@ export default function AdminCropTracker() {
             <div className="py-16 text-center text-gray-500">
               <div className="text-5xl mb-4">✅</div>
               <p className="font-medium">No pending claims</p>
+              <p className="text-sm mt-1">When a farmer registers and matches an unregistered profile, their claim appears here.</p>
             </div>
           ) : (
             <div className="space-y-4 p-4">
@@ -555,13 +661,13 @@ export default function AdminCropTracker() {
                       <div className="mt-3 flex items-center gap-3 text-xs text-gray-500">
                         <span>Matched by: <strong>{claim.matched_by}</strong></span>
                         <span>•</span>
-                        <span>{claim.tracker_entries} crop entries will transfer</span>
+                        <span>{claim.tracker_entries} crop {claim.tracker_entries === 1 ? "entry" : "entries"} will transfer</span>
                         <span>•</span>
                         <span>{new Date(claim.created_at).toLocaleDateString()}</span>
                       </div>
                     </div>
                     <div className="flex flex-col gap-2 shrink-0">
-                      <button onClick={() => handleApproveClaim(claim.id)}
+                      <button onClick={() => handleApproveClaim(claim)}
                         className="px-4 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg text-sm font-medium transition-colors">
                         ✓ Approve
                       </button>
@@ -588,6 +694,12 @@ export default function AdminCropTracker() {
             </div>
 
             <form onSubmit={handleSave} className="px-6 py-5 space-y-4">
+
+              {formError && (
+                <div className="px-3 py-2 rounded-lg border bg-red-50 border-red-200 text-red-800 text-sm font-medium">
+                  {formError}
+                </div>
+              )}
 
               {/* Farmer search */}
               <div>
@@ -643,7 +755,7 @@ export default function AdminCropTracker() {
                         {farmerResults.noMatches && (
                           <div className="px-3 py-3">
                             <p className="text-sm text-gray-500 mb-2">No farmers found for "{farmerResults.searchTerm}"</p>
-                            <button type="button" onClick={() => { setShowAddUnregistered(true); setNewUnregForm((f) => ({ ...f, full_name: farmerResults.searchTerm })); setFarmerResults({ registered: [], unregistered: [], noMatches: false, searchTerm: "" }); }}
+                            <button type="button" onClick={() => { setShowAddUnregistered(true); setNewUnregForm((f) => ({ ...f, full_name: farmerResults.searchTerm })); setFarmerResults(NO_FARMER_RESULTS); }}
                               className="w-full px-3 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-sm font-medium transition-colors">
                               + Track as unregistered farmer
                             </button>
@@ -654,6 +766,10 @@ export default function AdminCropTracker() {
 
                     {farmerSearching && <div className="absolute right-3 top-2.5 text-gray-400 text-xs">searching...</div>}
                   </div>
+                )}
+
+                {!editingId && !(form.farmer_id || form.unregistered_farmer_id) && farmerSearch.length > 0 && farmerSearch.length < 2 && (
+                  <p className="text-xs text-gray-400 mt-1">Type at least 2 characters to search</p>
                 )}
 
                 {/* Selected farmer badge */}
@@ -680,6 +796,7 @@ export default function AdminCropTracker() {
                   <textarea placeholder="Notes (optional)" value={newUnregForm.notes} rows={2}
                     onChange={(e) => setNewUnregForm((f) => ({ ...f, notes: e.target.value }))}
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm resize-none focus:ring-2 focus:ring-purple-500" />
+                  <p className="text-xs text-purple-700">If they register later with this name or phone number, they can claim these crop entries.</p>
                   <div className="flex gap-2">
                     <button type="button" onClick={() => setShowAddUnregistered(false)} className="flex-1 px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-lg text-sm">Cancel</button>
                     <button type="button" onClick={handleCreateUnregistered} disabled={saving} className="flex-1 px-3 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-sm font-medium disabled:opacity-50">
@@ -692,7 +809,7 @@ export default function AdminCropTracker() {
               {/* Crop Category */}
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Crop Category <span className="text-red-500">*</span></label>
-                <input type="text" list="category-suggestions" value={form.crop_category}
+                <input type="text" list="category-suggestions" value={form.crop_category} maxLength={100}
                   onChange={(e) => setForm((f) => ({ ...f, crop_category: e.target.value }))}
                   placeholder="e.g. Tomatoes, Bananas, Maize..."
                   required className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-green-500" />
@@ -713,16 +830,22 @@ export default function AdminCropTracker() {
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-green-500">
                     <option value="">Select unit...</option>
                     {UNITS.map((u) => <option key={u} value={u}>{u}</option>)}
+                    {form.unit && !UNITS.includes(form.unit) && <option value={form.unit}>{form.unit}</option>}
                   </select>
                 </div>
               </div>
 
               {/* Harvest Date */}
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Expected Harvest Date</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-sm font-medium text-gray-700">Expected Harvest Date</label>
+                  {form.harvest_date && (
+                    <button type="button" onClick={() => setForm((f) => ({ ...f, harvest_date: "" }))} className="text-xs text-gray-400 hover:text-gray-600">clear</button>
+                  )}
+                </div>
                 <input type="date" value={form.harvest_date} onChange={(e) => setForm((f) => ({ ...f, harvest_date: e.target.value }))}
                   className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-green-500" />
-                <p className="text-xs text-gray-400 mt-1">Admin and farmer will be notified on this date</p>
+                <p className="text-xs text-gray-400 mt-1">Admins, and the farmer if registered, are notified on this date</p>
               </div>
 
               {/* Status */}

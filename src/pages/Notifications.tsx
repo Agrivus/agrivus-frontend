@@ -96,6 +96,12 @@ const Notifications: React.FC = () => {
         return;
       }
 
+      // Crop tracker profile claim awaiting admin review
+      if (notification.data.unregisteredFarmerId && user?.role === "admin") {
+        navigate("/admin/crop-tracker?tab=claims");
+        return;
+      }
+
       // Transport offer notifications - route based on user role and notification type
       if (
         notification.type === "transport_offer" ||
