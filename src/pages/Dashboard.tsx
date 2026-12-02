@@ -5,6 +5,8 @@ import { Button, Card, LoadingSpinner, BoostBadge } from "../components/common";
 import ClaimPendingBanner from "../components/common/ClaimPendingBanner";
 import StatCard from "../components/common/StatCard";
 import { agrimallService } from "../services/agrimallService";
+import { api } from "../services/api";
+import { toVehicleDetails } from "../utils/transporterProfile";
 
 const Dashboard: React.FC = () => {
   const { user, refreshUser } = useAuth();
@@ -37,6 +39,18 @@ const Dashboard: React.FC = () => {
 
     loadStats();
   }, []);
+
+  // Transporters without vehicle details get a reminder (null = unknown).
+  const [vehicleMissing, setVehicleMissing] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (user?.role !== "transporter") return;
+    api
+      .get("/auth/profile")
+      .then((response) =>
+        setVehicleMissing(toVehicleDetails(response.data?.data?.profile) === null),
+      )
+      .catch(() => setVehicleMissing(null));
+  }, [user?.role]);
 
   useEffect(() => {
     if (user?.role !== "agro_supplier") return;
@@ -468,9 +482,11 @@ const Dashboard: React.FC = () => {
                       ✨ AI Insights & Recommendations
                     </Button>
                   </Link>
-                  <Button variant="outline" className="w-full">
-                    Update Availability
-                  </Button>
+                  <Link to="/vehicle-details">
+                    <Button variant="outline" className="w-full">
+                      🚚 Vehicle &amp; Availability
+                    </Button>
+                  </Link>
                 </div>
               </Card>
 
@@ -668,6 +684,25 @@ const Dashboard: React.FC = () => {
               setClaimMatch(null);
             }}
           />
+        )}
+
+        {user?.role === "transporter" && vehicleMissing === true && (
+          <Card className="p-5 mb-8 border-l-4 border-yellow-400 bg-yellow-50">
+            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-gray-900">
+                  🚚 Add your vehicle details
+                </h2>
+                <p className="text-gray-700 text-sm mt-1">
+                  Buyers choose transporters by vehicle and the towns they
+                  cover. Add yours so you get transport offers.
+                </p>
+              </div>
+              <Link to="/vehicle-details">
+                <Button variant="primary">Add Vehicle Details</Button>
+              </Link>
+            </div>
+          </Card>
         )}
 
         {/* Dashboard Content */}

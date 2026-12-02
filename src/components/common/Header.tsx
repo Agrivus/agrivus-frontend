@@ -99,10 +99,10 @@ const Header: React.FC = () => {
     }
 
     if (user?.role === "transporter") {
-      authenticatedLinks.push({
-        to: "/transport-offers",
-        label: "Transport Offers",
-      });
+      authenticatedLinks.push(
+        { to: "/transport-offers", label: "Transport Offers" },
+        { to: "/vehicle-details", label: "My Vehicle" },
+      );
     }
 
     if (user?.role === "buyer" || user?.role === "transporter") {

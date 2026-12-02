@@ -4,6 +4,12 @@ import { useAuth } from "../contexts/AuthContext";
 import { Button, Input, Card } from "../components/common";
 import type { UserRole } from "../types";
 import { getErrorMessage } from "../utils/errorHandler";
+import VehicleDetailsFields from "../components/transporter/VehicleDetailsFields";
+import {
+  EMPTY_VEHICLE_DETAILS,
+  toVehiclePayload,
+  validateVehicleDetails,
+} from "../utils/transporterProfile";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "https://api.agrivus.com";
 
@@ -21,6 +27,9 @@ const Register: React.FC = () => {
   });
   const [error, setError]     = useState("");
   const [loading, setLoading] = useState(false);
+  // Transporters add their vehicle at sign-up (rates and experience later).
+  const [vehicle, setVehicle] = useState(EMPTY_VEHICLE_DETAILS);
+  const isTransporter = formData.role === "transporter";
 
   const { register } = useAuth();
   const navigate      = useNavigate();
@@ -60,11 +69,23 @@ const Register: React.FC = () => {
       return;
     }
 
+    if (isTransporter) {
+      const vehicleError = validateVehicleDetails(vehicle);
+      if (vehicleError) {
+        setError(vehicleError);
+        return;
+      }
+    }
+
     setLoading(true);
 
     try {
       const { confirmPassword, ...registerData } = formData;
-      await register(registerData);
+      await register(
+        isTransporter
+          ? { ...registerData, profile: toVehiclePayload(vehicle, false) }
+          : registerData,
+      );
       navigate("/dashboard");
     } catch (err: any) {
       setError(
@@ -202,6 +223,18 @@ const Register: React.FC = () => {
                 </svg>
               }
             />
+
+            {isTransporter && (
+              <fieldset className="border border-green-100 bg-green-50/50 rounded-lg p-4">
+                <legend className="px-2 font-semibold text-dark-green">
+                  Your vehicle
+                </legend>
+                <p className="text-sm text-gray-600 mb-4">
+                  Buyers choose transporters by vehicle and the towns they cover.
+                </p>
+                <VehicleDetailsFields value={vehicle} onChange={setVehicle} />
+              </fieldset>
+            )}
 
             <div>
               <Input

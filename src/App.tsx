@@ -15,6 +15,7 @@ const CreateOrder = React.lazy(() => import("./pages/CreateOrder"));
 const Orders = React.lazy(() => import("./pages/Orders"));
 const OrderDetail = React.lazy(() => import("./pages/OrderDetail"));
 const TransportOffers = React.lazy(() => import("./pages/TransportOffers"));
+const VehicleDetails = React.lazy(() => import("./pages/VehicleDetails"));
 const Login = React.lazy(() => import("./pages/Login"));
 const ForgotPassword = React.lazy(() => import("./pages/ForgotPassword"));
 const Register = React.lazy(() => import("./pages/Register"));
@@ -158,6 +159,14 @@ function App() {
                     element={
                       <ProtectedRoute allowedRoles={["transporter"]}>
                         <TransportOffers />
+                      </ProtectedRoute>
+                    }
+                  />
+                  <Route
+                    path="/vehicle-details"
+                    element={
+                      <ProtectedRoute allowedRoles={["transporter"]}>
+                        <VehicleDetails />
                       </ProtectedRoute>
                     }
                   />
