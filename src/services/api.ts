@@ -33,6 +33,9 @@ const NO_CACHE_PATTERNS = [
   /\/cart/, // Cart operations
   /\/chat/, // Chat messages
   /\/notifications/, // Notifications
+  // Farm OS: the farmer's own records, loaded again right after each save,
+  // so a cached copy would hide what was just saved.
+  /\/farm-os\//,
 ];
 
 // Helper to check if endpoint should be cached

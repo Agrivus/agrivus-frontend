@@ -4,6 +4,19 @@ import { useAuth } from "../contexts/AuthContext";
 import api from "../services/api";
 import { Card, LoadingSpinner } from "../components/common";
 import FarmOSAnalytics from "./FarmOSAnalytics";
+import CropsModule from "../components/farmOS/crops/CropsModule";
+import {
+  categoryOfPlan,
+  formatArea,
+  toAreaUnit,
+  type CropPlanRow,
+  type CropsView,
+} from "../components/farmOS/crops/cropTypes";
+import {
+  CategoryIcon,
+  GrowthBar,
+} from "../components/farmOS/crops/cropUi";
+import { cropStage } from "../utils/cropPlanning";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 interface Farm {
@@ -17,6 +30,7 @@ interface Farm {
   worker_count: number;
   active_crops: number;
   livestock_groups: number;
+  details?: { area_unit?: string | null } | null;
 }
 
 interface Field {
@@ -42,18 +56,7 @@ interface Worker {
   total_days_worked: string | null;
 }
 
-interface CropPlan {
-  id: string;
-  crop_type: string;
-  variety: string | null;
-  field_name: string | null;
-  planned_area_ha: string | null;
-  planting_date: string | null;
-  expected_harvest_date: string | null;
-  status: string;
-  expected_yield_kg: string | null;
-  activity_count: number;
-}
+type CropPlan = CropPlanRow;
 
 interface LivestockGroup {
   id: string;
@@ -392,6 +395,7 @@ export default function FarmOS() {
 
   // UI
   const [section, setSection] = useState<Section>("overview");
+  const [cropView, setCropView] = useState<CropsView>({ level: "home" });
   const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
@@ -629,6 +633,46 @@ export default function FarmOS() {
     setSection(s);
   };
 
+  /** Crops: open its first screen, or one crop's page. */
+  const openCrops = (plan?: CropPlan) => {
+    setCropView(
+      plan
+        ? { level: "crop", category: categoryOfPlan(plan), planId: plan.id }
+        : { level: "home" },
+    );
+    navigate("crops");
+  };
+
+  /** After a change on the Crops screens: load what it touched again. */
+  const reloadForCrops = useCallback(
+    async (what: { plans?: boolean; fields?: boolean; stock?: boolean }) => {
+      const loads: Promise<void>[] = [];
+      if (what.plans)
+        loads.push(
+          api.get("/farm-os/crop-plans").then((r) => {
+            if (r.data.success) setCropPlans(r.data.data.cropPlans);
+          }),
+        );
+      if (what.fields)
+        loads.push(
+          api.get("/farm-os/fields").then((r) => {
+            if (r.data.success) setFields(r.data.data.fields);
+          }),
+        );
+      if (what.stock)
+        loads.push(
+          api.get("/farm-os/inventory").then((r) => {
+            if (r.data.success) {
+              setInventory(r.data.data.inventory);
+              setAlerts(r.data.data.alerts || []);
+            }
+          }),
+        );
+      await Promise.allSettled(loads);
+    },
+    [],
+  );
+
   const handleSubscribe = async (planId: string) => {
     try {
       setSubscribing(true);
@@ -688,25 +732,6 @@ export default function FarmOS() {
             const wr = await api.get("/farm-os/workers");
             if (wr.data.success) setWorkers(wr.data.data.workers);
           }
-          break;
-        case "crop":
-          if (editingId) {
-            await api.put(`/farm-os/crop-plans/${editingId}`, form);
-          } else {
-            await api.post("/farm-os/crop-plans", form);
-          }
-          flash(
-            "success",
-            editingId ? "Crop plan updated" : "Crop plan created",
-          );
-          {
-            const cr = await api.get("/farm-os/crop-plans");
-            if (cr.data.success) setCropPlans(cr.data.data.cropPlans);
-          }
-          break;
-        case "crop-activity":
-          await api.post("/farm-os/crop-activities", form);
-          flash("success", "Activity logged");
           break;
         case "livestock":
           if (editingId) {
@@ -1111,7 +1136,9 @@ export default function FarmOS() {
           {NAV.map((item) => (
             <button
               key={item.key}
-              onClick={() => navigate(item.key)}
+              onClick={() =>
+                item.key === "crops" ? openCrops() : navigate(item.key)
+              }
               className={`flex items-center gap-2 px-6 py-3.5 rounded-[40px] border-none font-semibold text-[14px] whitespace-nowrap transition-all duration-300 ${
                 section === item.key
                   ? "text-white shadow-md"
@@ -1174,7 +1201,7 @@ export default function FarmOS() {
 
                 <div
                   className="farm-glass-card p-5 relative overflow-hidden cursor-pointer group"
-                  onClick={() => navigate("crops")}
+                  onClick={() => openCrops()}
                 >
                   <div className="absolute top-0 left-[-100%] w-full h-full bg-gradient-to-r from-transparent via-white/30 to-transparent transition-all duration-500 group-hover:left-[100%]"></div>
                   <div
@@ -1266,13 +1293,10 @@ export default function FarmOS() {
                 </h3>
                 <div className="flex gap-3 flex-wrap relative z-10">
                   <button
-                    onClick={() => {
-                      navigate("crops");
-                      openModal("crop-activity");
-                    }}
+                    onClick={() => openCrops()}
                     className="bg-white/15 backdrop-blur-md border border-white/30 px-6 py-3 rounded-[60px] font-semibold text-[14px] flex items-center gap-2.5 text-white hover:bg-white/30 hover:scale-105 transition-all"
                   >
-                    <i className="fas fa-seedling"></i> Crop Activity
+                    <i className="fas fa-seedling"></i> Crop Job
                   </button>
                   <button
                     onClick={() => {
@@ -1504,7 +1528,7 @@ export default function FarmOS() {
                   </h3>
                   <span
                     className="text-[#2d6a4f] text-[13px] cursor-pointer font-medium hover:underline"
-                    onClick={() => navigate("crops")}
+                    onClick={() => openCrops()}
                   >
                     🌾 Manage All →
                   </span>
@@ -1523,35 +1547,36 @@ export default function FarmOS() {
                         <div
                           key={plan.id}
                           className="bg-gradient-to-br from-[#f8f9fa] to-white rounded-xl p-5 text-center transition-all duration-300 hover:-translate-y-1 hover:shadow-lg border border-[#dad7cd] hover:border-[#40916c] cursor-pointer"
-                          onClick={() => openModal("crop", plan)}
+                          onClick={() => openCrops(plan)}
                         >
-                          <div className="text-[42px] mb-3">
-                            {plan.crop_type.toLowerCase().includes("maize")
-                              ? "🌽"
-                              : plan.crop_type.toLowerCase().includes("tomato")
-                                ? "🍅"
-                                : "🌱"}
-                          </div>
-                          <div className="font-bold text-[16px] text-[#081c15] mb-1">
-                            {plan.crop_type}
-                          </div>
-                          <div className="text-[13px] text-[#52796f]">
-                            {plan.field_name ?? "No field assigned"} •{" "}
-                            {plan.planned_area_ha ?? "0"} ha
-                          </div>
-
-                          {/* Fake Progress based on dates if available, or static 50% */}
-                          <div className="bg-[#dad7cd] rounded-full h-2 mt-4 overflow-hidden">
-                            <div
-                              className="h-full rounded-full bg-gradient-to-r from-[#2d6a4f] to-[#40916c]"
-                              style={{ width: "50%" }}
-                            ></div>
-                          </div>
-                          <div className="text-[11px] mt-2 text-[#52796f] font-medium">
-                            {plan.expected_harvest_date
-                              ? `Harvest: ${new Date(plan.expected_harvest_date).toLocaleDateString()}`
-                              : "Growing"}
-                          </div>
+                          {(() => {
+                            const stage = cropStage(plan);
+                            return (
+                              <>
+                                <div className="w-14 h-14 mx-auto mb-3 rounded-full bg-[#e8f5e9] flex items-center justify-center">
+                                  <CategoryIcon
+                                    category={categoryOfPlan(plan)}
+                                    className="text-[#2d6a4f] text-2xl"
+                                  />
+                                </div>
+                                <div className="font-bold text-[16px] text-[#081c15] mb-1">
+                                  {plan.crop_type}
+                                </div>
+                                <div className="text-[13px] text-[#52796f]">
+                                  {plan.field_name ?? "No field"}
+                                  {plan.planned_area_ha
+                                    ? ` • ${formatArea(plan.planned_area_ha, toAreaUnit(farm?.details?.area_unit))}`
+                                    : ""}
+                                </div>
+                                <div className="mt-4">
+                                  <GrowthBar progress={stage.progress ?? 0} />
+                                </div>
+                                <div className="text-[12px] mt-2 text-[#2d3e40] font-semibold">
+                                  {stage.next}
+                                </div>
+                              </>
+                            );
+                          })()}
                         </div>
                       ))}
                   </div>
@@ -1788,189 +1813,19 @@ export default function FarmOS() {
 
           {/* ── CROPS ── */}
           {section === "crops" && (
-            <div className="animate-fade-in space-y-6">
-              <div className="flex justify-between items-center flex-wrap gap-4">
-                <h2 className="text-2xl font-bold text-[#081c15] flex items-center gap-3">
-                  <i className="fas fa-seedling text-[#2d6a4f]"></i> Crop Plans
-                </h2>
-                <div className="flex gap-3">
-                  <button
-                    onClick={() => openModal("crop-activity")}
-                    className="bg-white/50 border border-[#dad7cd] text-[#2d6a4f] px-5 py-2.5 rounded-[60px] font-semibold text-sm hover:bg-white shadow-sm transition-all"
-                  >
-                    + Log Activity
-                  </button>
-                  <button
-                    onClick={() => openModal("crop")}
-                    className="bg-[var(--farm-primary)] text-white px-5 py-2.5 rounded-[60px] font-semibold text-sm hover:bg-[var(--farm-primary-light)] shadow-md transition-all"
-                  >
-                    + New Crop Plan
-                  </button>
-                </div>
-              </div>
-
-              {/* Filter tabs */}
-              <div className="flex gap-2 mb-4 flex-wrap">
-                {["all", "active", "planned", "harvested"].map((s) => {
-                  const count =
-                    s === "all"
-                      ? cropPlans.length
-                      : cropPlans.filter((c) => c.status === s).length;
-                  return (
-                    <button
-                      key={s}
-                      onClick={() => setForm((f) => ({ ...f, _cropFilter: s }))}
-                      className={`px-4 py-2 rounded-[60px] text-[13px] font-bold transition-all ${
-                        (form._cropFilter || "all") === s
-                          ? "bg-[var(--farm-primary)] text-white shadow-md"
-                          : "bg-white/60 text-[#52796f] border border-[#dad7cd] hover:bg-white"
-                      }`}
-                    >
-                      {s.charAt(0).toUpperCase() + s.slice(1)} ({count})
-                    </button>
-                  );
-                })}
-              </div>
-
-              {cropPlans.length === 0 ? (
-                <div className="farm-glass-card py-16 text-center">
-                  <i className="fas fa-seedling text-5xl text-[#dad7cd] mb-4"></i>
-                  <p className="font-bold text-[#081c15] text-lg">
-                    No crop plans yet
-                  </p>
-                  <button
-                    onClick={() => openModal("crop")}
-                    className="mt-5 bg-[var(--farm-primary)] text-white px-6 py-2.5 rounded-[60px] font-semibold text-sm shadow-md hover:-translate-y-0.5 transition-transform"
-                  >
-                    Create First Plan
-                  </button>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {cropPlans
-                    .filter(
-                      (c) =>
-                        (form._cropFilter || "all") === "all" ||
-                        c.status === form._cropFilter,
-                    )
-                    .map((plan) => (
-                      <div
-                        key={plan.id}
-                        className="farm-glass-card p-5 transition-transform hover:-translate-y-1 cursor-pointer flex flex-col md:flex-row gap-5 items-start md:items-center justify-between"
-                        onClick={() => openModal("crop", plan)}
-                      >
-                        <div className="flex-1 w-full">
-                          <div className="flex items-center gap-4 mb-4 flex-wrap">
-                            <span className="text-[40px] leading-none shrink-0 drop-shadow-sm">
-                              {plan.crop_type.toLowerCase().includes("maize")
-                                ? "🌽"
-                                : plan.crop_type
-                                      .toLowerCase()
-                                      .includes("tomato")
-                                  ? "🍅"
-                                  : "🌱"}
-                            </span>
-                            <div>
-                              <div className="flex items-center gap-3 flex-wrap">
-                                <h3 className="font-bold text-[18px] text-[#081c15]">
-                                  {plan.crop_type}
-                                </h3>
-                                {plan.variety && (
-                                  <span className="text-[13px] text-[#52796f]">
-                                    ({plan.variety})
-                                  </span>
-                                )}
-                                <span
-                                  className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold uppercase tracking-wide ${
-                                    plan.status === "active"
-                                      ? "bg-[#e8f5e9] text-[#2d6a4f]"
-                                      : plan.status === "harvested"
-                                        ? "bg-[#fff3e0] text-[#ff9f1c]"
-                                        : plan.status === "planned"
-                                          ? "bg-[#e0f7fa] text-[#118ab2]"
-                                          : "bg-gray-100 text-gray-600"
-                                  }`}
-                                >
-                                  {plan.status}
-                                </span>
-                              </div>
-                              <div className="text-[13px] text-[#2d6a4f] font-semibold mt-1 flex items-center gap-1.5">
-                                <i className="fas fa-map-marker-alt"></i>{" "}
-                                {plan.field_name ?? "Unassigned Field"}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-[13px] text-[#2d3e40] bg-[#f8f9fa]/80 p-3.5 rounded-xl border border-black/5">
-                            <div>
-                              <div className="text-[#52796f] text-[10px] uppercase font-bold tracking-wider mb-0.5">
-                                Area
-                              </div>
-                              <div className="font-bold text-[#081c15]">
-                                {plan.planned_area_ha
-                                  ? `${parseFloat(plan.planned_area_ha).toLocaleString()} ha`
-                                  : "—"}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[#52796f] text-[10px] uppercase font-bold tracking-wider mb-0.5">
-                                Planted
-                              </div>
-                              <div className="font-bold text-[#081c15]">
-                                {plan.planting_date
-                                  ? new Date(
-                                      plan.planting_date,
-                                    ).toLocaleDateString("en-GB", {
-                                      day: "2-digit",
-                                      month: "short",
-                                      year: "numeric",
-                                    })
-                                  : "—"}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[#52796f] text-[10px] uppercase font-bold tracking-wider mb-0.5">
-                                Harvest
-                              </div>
-                              <div className="font-bold text-[#081c15]">
-                                {plan.expected_harvest_date
-                                  ? new Date(
-                                      plan.expected_harvest_date,
-                                    ).toLocaleDateString("en-GB", {
-                                      day: "2-digit",
-                                      month: "short",
-                                      year: "numeric",
-                                    })
-                                  : "—"}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[#52796f] text-[10px] uppercase font-bold tracking-wider mb-0.5">
-                                Expected Yield
-                              </div>
-                              <div className="font-bold text-[#081c15]">
-                                {plan.expected_yield_kg
-                                  ? `${parseFloat(plan.expected_yield_kg).toLocaleString()} kg`
-                                  : "—"}
-                              </div>
-                            </div>
-                          </div>
-                          {plan.activity_count > 0 && (
-                            <div className="mt-3 text-[12px] text-[#52796f] flex items-center gap-1.5 font-medium">
-                              <i className="fas fa-history"></i>{" "}
-                              {plan.activity_count} activities logged
-                            </div>
-                          )}
-                        </div>
-                        <div className="shrink-0 w-full md:w-auto flex justify-end">
-                          <button className="bg-white/80 border border-[#dad7cd] w-10 h-10 rounded-full flex items-center justify-center text-[#2d6a4f] hover:bg-[var(--farm-primary)] hover:text-white hover:border-[var(--farm-primary)] transition-all shadow-sm">
-                            <i className="fas fa-pen text-sm"></i>
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                </div>
-              )}
-            </div>
+            <CropsModule
+              view={cropView}
+              onView={setCropView}
+              hasFarm={!!farm}
+              onSetUpFarm={() => openModal("farm", farm)}
+              plans={cropPlans}
+              fields={fields}
+              workers={workers}
+              stock={inventory}
+              areaUnit={toAreaUnit(farm?.details?.area_unit)}
+              meName={user?.fullName ?? ""}
+              onReload={reloadForCrops}
+            />
           )}
 
           {/* ── LIVESTOCK ── */}
@@ -3763,8 +3618,6 @@ export default function FarmOS() {
                       farm: "Farm Profile",
                       field: modal.editing ? "Edit Field" : "Add Field",
                       worker: modal.editing ? "Edit Worker" : "Add Worker",
-                      crop: modal.editing ? "Edit Crop Plan" : "New Crop Plan",
-                      "crop-activity": "Log Crop Activity",
                       livestock: modal.editing
                         ? "Edit Livestock"
                         : "Add Livestock",
@@ -4055,307 +3908,6 @@ export default function FarmOS() {
                         </select>
                       </Field>
                     )}
-                  </>
-                )}
-
-                {modal.type === "crop" && (
-                  <>
-                    <div className="grid grid-cols-2 gap-3">
-                      <Field label="Crop Type" required>
-                        <input
-                          type="text"
-                          value={form.crop_type ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              crop_type: e.target.value,
-                            }))
-                          }
-                          required
-                          placeholder="e.g. Tomatoes"
-                          className={inputCls}
-                        />
-                      </Field>
-                      <Field label="Variety">
-                        <input
-                          type="text"
-                          value={form.variety ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              variety: e.target.value,
-                            }))
-                          }
-                          placeholder="e.g. Heinz 1370"
-                          className={inputCls}
-                        />
-                      </Field>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <Field label="Field">
-                        <select
-                          value={form.field_id ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              field_id: e.target.value,
-                            }))
-                          }
-                          className={inputCls}
-                        >
-                          <option value="">No field</option>
-                          {fields.map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.name}
-                            </option>
-                          ))}
-                        </select>
-                      </Field>
-                      <Field label="Area (ha)">
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.1"
-                          value={form.planned_area_ha ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              planned_area_ha: e.target.value,
-                            }))
-                          }
-                          className={inputCls}
-                        />
-                      </Field>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <Field label="Planting Date">
-                        <input
-                          type="date"
-                          value={form.planting_date ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              planting_date: e.target.value,
-                            }))
-                          }
-                          className={inputCls}
-                        />
-                      </Field>
-                      <Field label="Expected Harvest">
-                        <input
-                          type="date"
-                          value={form.expected_harvest_date ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              expected_harvest_date: e.target.value,
-                            }))
-                          }
-                          className={inputCls}
-                        />
-                      </Field>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <Field label="Expected Yield (kg)">
-                        <input
-                          type="number"
-                          min="0"
-                          value={form.expected_yield_kg ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              expected_yield_kg: e.target.value,
-                            }))
-                          }
-                          className={inputCls}
-                        />
-                      </Field>
-                      <Field label="Season">
-                        <input
-                          type="text"
-                          value={form.season ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({ ...f, season: e.target.value }))
-                          }
-                          placeholder="e.g. 2025/26"
-                          className={inputCls}
-                        />
-                      </Field>
-                    </div>
-                    {modal.editing && (
-                      <Field label="Status">
-                        <select
-                          value={form.status ?? "planned"}
-                          onChange={(e) =>
-                            setForm((f) => ({ ...f, status: e.target.value }))
-                          }
-                          className={inputCls}
-                        >
-                          {[
-                            "planned",
-                            "active",
-                            "harvested",
-                            "failed",
-                            "cancelled",
-                          ].map((s) => (
-                            <option key={s} value={s}>
-                              {s}
-                            </option>
-                          ))}
-                        </select>
-                      </Field>
-                    )}
-                    <Field label="Notes">
-                      <textarea
-                        value={form.notes ?? ""}
-                        onChange={(e) =>
-                          setForm((f) => ({ ...f, notes: e.target.value }))
-                        }
-                        rows={2}
-                        className={inputCls + " resize-none"}
-                      />
-                    </Field>
-                  </>
-                )}
-
-                {modal.type === "crop-activity" && (
-                  <>
-                    <div className="grid grid-cols-2 gap-3">
-                      <Field label="Activity Type" required>
-                        <select
-                          value={form.activity_type ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              activity_type: e.target.value,
-                            }))
-                          }
-                          required
-                          className={inputCls}
-                        >
-                          <option value="">Select...</option>
-                          {[
-                            "planting",
-                            "fertilising",
-                            "spraying",
-                            "irrigation",
-                            "weeding",
-                            "pruning",
-                            "harvesting",
-                            "inspection",
-                            "other",
-                          ].map((a) => (
-                            <option key={a} value={a}>
-                              {a}
-                            </option>
-                          ))}
-                        </select>
-                      </Field>
-                      <Field label="Date">
-                        <input
-                          type="date"
-                          value={
-                            form.activity_date ??
-                            new Date().toISOString().split("T")[0]
-                          }
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              activity_date: e.target.value,
-                            }))
-                          }
-                          className={inputCls}
-                        />
-                      </Field>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <Field label="Crop Plan">
-                        <select
-                          value={form.crop_plan_id ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              crop_plan_id: e.target.value,
-                            }))
-                          }
-                          className={inputCls}
-                        >
-                          <option value="">None</option>
-                          {cropPlans.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.crop_type}
-                            </option>
-                          ))}
-                        </select>
-                      </Field>
-                      <Field label="Field">
-                        <select
-                          value={form.field_id ?? ""}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              field_id: e.target.value,
-                            }))
-                          }
-                          className={inputCls}
-                        >
-                          <option value="">None</option>
-                          {fields.map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.name}
-                            </option>
-                          ))}
-                        </select>
-                      </Field>
-                    </div>
-                    <Field label="Area Covered (ha)">
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.1"
-                        value={form.area_covered_ha ?? ""}
-                        onChange={(e) =>
-                          setForm((f) => ({
-                            ...f,
-                            area_covered_ha: e.target.value,
-                          }))
-                        }
-                        className={inputCls}
-                      />
-                    </Field>
-                    <Field label="Description">
-                      <textarea
-                        value={form.description ?? ""}
-                        onChange={(e) =>
-                          setForm((f) => ({
-                            ...f,
-                            description: e.target.value,
-                          }))
-                        }
-                        rows={2}
-                        placeholder="What was done..."
-                        className={inputCls + " resize-none"}
-                      />
-                    </Field>
-                    <Field label="Logged By">
-                      <select
-                        value={form.logged_by ?? ""}
-                        onChange={(e) =>
-                          setForm((f) => ({
-                            ...f,
-                            logged_by: e.target.value,
-                          }))
-                        }
-                        className={inputCls}
-                      >
-                        <option value="">Owner / Self</option>
-                        {workers.map((w) => (
-                          <option key={w.id} value={w.id}>
-                            {w.full_name}
-                          </option>
-                        ))}
-                      </select>
-                    </Field>
                   </>
                 )}
 
